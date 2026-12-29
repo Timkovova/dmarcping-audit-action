@@ -1,0 +1,152 @@
+name: 'DMARCPing Domain, SEO, SSL & XML Feed Audit'
+description: 'Post-deploy CI audit for HTTP uptime, TTFB, SSL, DMARC/SPF, robots.txt, XML Sitemaps & E-Commerce product feeds.'
+author: 'DMARCPing'
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  domain:
+    description: 'Public domain name to audit after deployment (e.g. my-shop.com)'
+    required: true
+  min-score:
+    description: 'Minimum acceptable health score (0-100). Set 0 to never fail build.'
+    required: false
+    default: '60'
+  fail-on-robots-block:
+    description: 'Fail workflow if robots.txt blocks all crawlers (Disallow: /)'
+    required: false
+    default: 'true'
+  sitemap-url:
+    description: 'Optional public XML sitemap URL to validate (e.g. https://my-shop.com/sitemap.xml)'
+    required: false
+    default: ''
+  xml-feed-url:
+    description: 'Optional Google Merchant / YML / e-commerce XML product feed URL to validate'
+    required: false
+    default: ''
+
+outputs:
+  score:
+    description: 'Overall domain health score (0-100)'
+    value: ${{ steps.audit.outputs.score }}
+  grade:
+    description: 'Letter health grade (A+, A, B, C, D, F)'
+    value: ${{ steps.audit.outputs.grade }}
+  http-code:
+    description: 'Live HTTP status code'
+    value: ${{ steps.audit.outputs.http_code }}
+  ttfb-ms:
+    description: 'Time to First Byte in milliseconds'
+    value: ${{ steps.audit.outputs.ttfb_ms }}
+  ssl-days-left:
+    description: 'Days remaining before SSL certificate expires'
+    value: ${{ steps.audit.outputs.ssl_days_left }}
+  report-url:
+    description: 'Full interactive audit report URL on DMARCPing'
+    value: ${{ steps.audit.outputs.report_url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run DMARCPing Post-Deploy Audit
+      id: audit
+      shell: bash
+      env:
+        INPUT_DOMAIN: ${{ inputs.domain }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_FAIL_ROBOTS: ${{ inputs.fail-on-robots-block }}
+        INPUT_SITEMAP_URL: ${{ inputs.sitemap-url }}
+        INPUT_XML_FEED_URL: ${{ inputs.xml-feed-url }}
+      run: |
+        node - <<'EOF'
+        const fs = require('fs');
+        const endpoint = 'https://dmarcping.com/mcp';
+
+        async function callMcp(name, args) {
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'DMARCPing-GitHub-Action/1.0' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name, arguments: args } })
+          });
+          if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
+          const rpc = await res.json();
+          const txt = rpc?.result?.content?.[0]?.text || '{}';
+          const data = JSON.parse(txt);
+          if (rpc?.result?.isError) throw new Error(data.error || txt);
+          return data;
+        }
+
+        (async () => {
+          const dom = (process.env.INPUT_DOMAIN || '').trim();
+          const minScore = parseInt(process.env.INPUT_MIN_SCORE || '60', 10) || 0;
+          const failRobots = String(process.env.INPUT_FAIL_ROBOTS || 'true').toLowerCase() === 'true';
+          const smUrl = (process.env.INPUT_SITEMAP_URL || '').trim();
+          const xfUrl = (process.env.INPUT_XML_FEED_URL || '').trim();
+
+          const d = await callMcp('audit_domain', { domain: dom });
+          console.log(`DMARCPing Audit: ${d.domain} -> ${d.score}/100 (${d.grade}), HTTP ${d.http_code}, TTFB ${d.ttfb_ms}ms, SSL ${d.ssl_days_left ?? 'N/A'}d`);
+          console.log(`Full Report: ${d.full_report_url}`);
+
+          if (process.env.GITHUB_OUTPUT) {
+            const out = [
+              `score=${d.score ?? 0}`,
+              `grade=${d.grade ?? ''}`,
+              `http_code=${d.http_code ?? 0}`,
+              `ttfb_ms=${d.ttfb_ms ?? 0}`,
+              `ssl_days_left=${d.ssl_days_left ?? ''}`,
+              `report_url=${d.full_report_url ?? ''}`
+            ].join('\n') + '\n';
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          }
+
+          const lines = [
+            `## 🛡️ DMARCPing Post-Deploy Audit: \`${d.domain}\` — **${d.score}/100 (${d.grade})**`,
+            '',
+            '| Check | Result |',
+            '| :--- | :--- |',
+            `| **HTTP / TTFB** | \`${d.http_code}\` (${d.ttfb_ms} ms) |`,
+            `| **SSL Days Remaining** | \`${d.ssl_days_left ?? 'N/A'}\` |`,
+            `| **DMARC / SPF** | DMARC: \`${d.dmarc_status}\` · SPF: \`${d.spf_status}\` |`,
+            `| **robots.txt Block** | ${d.robots_disallow_all ? '🚨 \`Disallow: /\` ACTIVE!' : '✅ Crawl Allowed'} |`,
+            `| **Full Interactive Report** | [${d.full_report_url}](${d.full_report_url}) |`
+          ];
+
+          let failed = false;
+          if (d.score < minScore) {
+            console.error(`::error::DMARCPing score ${d.score}/100 is below min-score ${minScore}. See ${d.full_report_url}`);
+            failed = true;
+          }
+          if (failRobots && d.robots_disallow_all) {
+            console.error(`::error::Staging robots.txt Disallow: / detected on ${d.domain}!`);
+            failed = true;
+          }
+
+          if (smUrl) {
+            const sm = await callMcp('check_sitemap', { url: smUrl });
+            lines.push(`| **XML Sitemap** | HTTP \`${sm.http_code}\` · Valid XML: \`${sm.valid_xml}\` · URLs: \`${sm.urls_count}\` · Issues: \`${sm.issues_count}\` |`);
+            if (!sm.valid_xml || sm.http_code >= 400) {
+              console.error(`::error::Sitemap validation failed for ${smUrl}`);
+              failed = true;
+            }
+          }
+
+          if (xfUrl) {
+            const xf = await callMcp('check_xml_feed', { url: xfUrl });
+            lines.push(`| **Product XML Feed** | HTTP \`${xf.http_code}\` · Format: \`${xf.format}\` · Items: \`${xf.items_count}\` · Issues: \`${xf.issues_count}\` |`);
+            if (!xf.valid_xml || xf.http_code >= 400) {
+              console.error(`::error::Product XML feed validation failed for ${xfUrl}`);
+              failed = true;
+            }
+          }
+
+          lines.push('', '> Automated 24/7 monitoring & Telegram/WhatsApp alerts: [https://dmarcping.com](https://dmarcping.com)');
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+          }
+          if (failed) process.exit(1);
+        })().catch(err => {
+          console.error(`::error::DMARCPing Audit failed: ${err.message}`);
+          process.exit(1);
+        });
+        EOF
